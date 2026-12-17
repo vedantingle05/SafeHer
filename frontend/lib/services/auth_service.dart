@@ -26,6 +26,8 @@ class AuthService extends ChangeNotifier {
   UserModel? _currentUser;
   bool _isLoading = false;
   bool _isProfileLoading = false;
+  bool _isSavingContacts = false;
+  int _contactRevision = 0;
   String? _error;
   bool _emailNotConfirmed = false;
   String? _lastAuthEmail;
@@ -66,9 +68,10 @@ class AuthService extends ChangeNotifier {
       final raw = prefs.getString(_profileCacheKey);
       if (raw == null) return;
       final data = jsonDecode(raw) as Map<String, dynamic>;
-      // Only restore if we actually still have a session; otherwise cached
-      // data could leak between accounts.
-      if (_sb.auth.currentSession == null) return;
+      final userId = _sb.auth.currentUser?.id;
+      if (userId == null || data['id'] != userId || _currentUser != null) {
+        return;
+      }
       _currentUser = UserModel.fromJson(data);
       debugPrint('📦 Restored cached profile for ${_currentUser!.email}');
       notifyListeners();
@@ -422,10 +425,16 @@ class AuthService extends ChangeNotifier {
 
     _isProfileLoading = true;
     notifyListeners();
+    final userId = _sb.auth.currentUser?.id;
+    final contactRevision = _contactRevision;
+
+    bool isCurrent() =>
+        userId == _sb.auth.currentUser?.id && contactRevision == _contactRevision;
 
     try {
       debugPrint('🔄 Fetching profile from ${ApiService.baseUrl}/user/profile');
-      final res = await apiService.get('/user/profile');
+      final res = await apiService.get('/user/profile', useCache: false);
+      if (!isCurrent()) return;
       final data = res['data'];
       if (data == null || data is! Map<String, dynamic>) {
         throw Exception('Profile response missing data field');
@@ -436,6 +445,7 @@ class AuthService extends ChangeNotifier {
       unawaited(_persistCachedProfile());
       await _registerFcmTokenIfPossible();
     } on ApiException catch (e) {
+      if (!isCurrent()) return;
       debugPrint('❌ fetchProfile ApiException: $e');
       _error = e.statusCode == 401
           ? 'Session expired. Please sign in again.'
@@ -448,6 +458,7 @@ class AuthService extends ChangeNotifier {
         _error = null;
       }
     } catch (e) {
+      if (!isCurrent()) return;
       debugPrint('❌ fetchProfile error: $e');
       _error =
           'Could not reach server at ${ApiService.baseUrl}. Start the backend or set API_BASE_URL.';
@@ -480,34 +491,66 @@ class AuthService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<bool> addEmergencyContact(EmergencyContact contact) async {
-    try {
-      await apiService.post('/user/contacts', contact.toJson());
-      // Invalidate the cached profile so the refetch below actually hits the
-      // server and reflects the new contact (otherwise the 1-min ApiService
-      // cache serves the old profile with the contact missing).
-      ApiService.clearCacheFor('/user/profile');
-      await fetchProfile();
-      return true;
-    } catch (e) {
-      _error = 'Failed to add contact.';
-      debugPrint('❌ addEmergencyContact failed: $e');
-      notifyListeners();
+  Future<bool> addEmergencyContact(EmergencyContact contact) => _saveContacts(
+        () => apiService.post('/user/contacts', contact.toJson()),
+        'Could not add the contact.',
+      );
+
+  Future<bool> removeEmergencyContact(String contactId) => _saveContacts(
+        () => apiService.delete('/user/contacts/$contactId'),
+        'Could not remove the contact.',
+      );
+
+  Future<bool> _saveContacts(
+    Future<Map<String, dynamic>> Function() request,
+    String failureMessage,
+  ) async {
+    if (_isSavingContacts) {
+      _error = 'Wait for the current contact change to finish.';
       return false;
     }
-  }
-
-  Future<bool> removeEmergencyContact(String contactId) async {
+    _isSavingContacts = true;
+    final userId = _sb.auth.currentUser?.id;
     try {
-      await apiService.delete('/user/contacts/$contactId');
-      ApiService.clearCacheFor('/user/profile');
-      await fetchProfile();
+      final response = await request();
+      final sessionUser = _sb.auth.currentUser;
+      if (sessionUser == null || userId != sessionUser.id) return false;
+      final data = response['data'];
+      final contactList = data is Map<String, dynamic>
+          ? data['emergencyContacts']
+          : data;
+      final contacts = (contactList as List<dynamic>)
+          .map((contact) =>
+              EmergencyContact.fromJson(contact as Map<String, dynamic>))
+          .toList();
+      final user = _currentUser ?? _userFromSupabaseUser(sessionUser);
+      // A profile request started before this save may contain older contacts.
+      _contactRevision++;
+      _currentUser = UserModel(
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        phone: user.phone,
+        profileImage: user.profileImage,
+        emergencyContacts: contacts,
+      );
+      _error = null;
+      unawaited(_persistCachedProfile());
       return true;
-    } catch (e) {
-      _error = 'Failed to remove contact.';
-      debugPrint('❌ removeEmergencyContact failed: $e');
-      notifyListeners();
+    } on ApiException catch (e) {
+      if (userId != _sb.auth.currentUser?.id) return false;
+      _error = e.statusCode == 0
+          ? 'Could not reach the server. Check that the backend is running.'
+          : '$failureMessage ${e.message}';
       return false;
+    } catch (e) {
+      if (userId != _sb.auth.currentUser?.id) return false;
+      _error = failureMessage;
+      debugPrint('Contact update failed: $e');
+      return false;
+    } finally {
+      _isSavingContacts = false;
+      notifyListeners();
     }
   }
 

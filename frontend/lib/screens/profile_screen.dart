@@ -57,9 +57,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final auth = context.read<AuthService>();
     try {
       await api.uploadFile(folder: 'avatars', filePath: picked.path);
-      // Backend already updated profile_image. Clear the cached profile so the
-      // refetch returns the NEW image instead of the stale cached copy.
-      ApiService.clearCacheFor('/user/profile');
       if (!mounted) return;
       await auth.fetchProfile();
       if (!mounted) return;
@@ -274,61 +271,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   void _addContactDialog(BuildContext context) {
-    final nameCtrl = TextEditingController();
-    final phoneCtrl = TextEditingController();
-    final relationCtrl = TextEditingController();
-
+    final auth = context.read<AuthService>();
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Add Emergency Contact'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(labelText: 'Name'),
-              textCapitalization: TextCapitalization.words,
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: phoneCtrl,
-              decoration: const InputDecoration(
-                  labelText: 'Phone', hintText: '+91 9876543210'),
-              keyboardType: TextInputType.phone,
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: relationCtrl,
-              decoration: const InputDecoration(
-                  labelText: 'Relation (optional)', hintText: 'e.g. Mother'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              if (nameCtrl.text.isNotEmpty && phoneCtrl.text.isNotEmpty) {
-                context.read<AuthService>().addEmergencyContact(
-                  EmergencyContact(
-                    name: nameCtrl.text.trim(),
-                    phone: phoneCtrl.text.trim(),
-                    relation: relationCtrl.text.trim().isNotEmpty
-                        ? relationCtrl.text.trim()
-                        : null,
-                  ),
-                );
-                Navigator.pop(ctx);
-              }
-            },
-            child: const Text('Add'),
-          ),
-        ],
-      ),
+      barrierDismissible: false,
+      builder: (_) => _AddContactDialog(auth: auth),
     );
   }
 
@@ -361,6 +308,116 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 }
 
+class _AddContactDialog extends StatefulWidget {
+  const _AddContactDialog({required this.auth});
+
+  final AuthService auth;
+
+  @override
+  State<_AddContactDialog> createState() => _AddContactDialogState();
+}
+
+class _AddContactDialogState extends State<_AddContactDialog> {
+  final _name = TextEditingController();
+  final _phone = TextEditingController();
+  final _relation = TextEditingController();
+  bool _saving = false;
+  String? _error;
+
+  Future<void> _save() async {
+    if (_saving) return;
+    final name = _name.text.trim();
+    final phone = _phone.text.trim();
+    if (name.isEmpty || phone.isEmpty) {
+      setState(() => _error = 'Enter a name and phone number.');
+      return;
+    }
+
+    final relation = _relation.text.trim();
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final saved = await widget.auth.addEmergencyContact(EmergencyContact(
+      name: name,
+      phone: phone,
+      relation: relation.isEmpty ? null : relation,
+    ));
+    if (!mounted) return;
+    if (saved) {
+      Navigator.of(context).pop();
+      return;
+    }
+    setState(() {
+      _saving = false;
+      _error = widget.auth.error ?? 'Could not add the contact.';
+    });
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _phone.dispose();
+    _relation.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_saving,
+      child: AlertDialog(
+        scrollable: true,
+        title: const Text('Add Emergency Contact'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _name,
+              enabled: !_saving,
+              decoration: const InputDecoration(labelText: 'Name'),
+              textCapitalization: TextCapitalization.words,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _phone,
+              enabled: !_saving,
+              decoration: const InputDecoration(
+                  labelText: 'Phone', hintText: '+91 9876543210'),
+              keyboardType: TextInputType.phone,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _relation,
+              enabled: !_saving,
+              decoration: const InputDecoration(
+                  labelText: 'Relation (optional)', hintText: 'e.g. Mother'),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                _error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: _saving ? null : () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: _saving ? null : _save,
+            child: Text(_saving ? 'Saving…' : 'Add'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _ContactCard extends StatelessWidget {
   final EmergencyContact contact;
   const _ContactCard({required this.contact});
@@ -385,11 +442,19 @@ class _ContactCard extends StatelessWidget {
         ),
         trailing: IconButton(
           icon: const Icon(Icons.delete_outline, color: AppColors.emergency),
-          onPressed: () {
-            if (contact.id != null) {
-              context.read<AuthService>().removeEmergencyContact(contact.id!);
-            }
-          },
+          onPressed: contact.id == null
+              ? null
+              : () async {
+                  final auth = context.read<AuthService>();
+                  final removed = await auth.removeEmergencyContact(contact.id!);
+                  if (!removed && context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(auth.error ?? 'Could not remove the contact.'),
+                      ),
+                    );
+                  }
+                },
         ),
       ),
     );

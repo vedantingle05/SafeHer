@@ -78,7 +78,8 @@ exports.updateProfile = async (req, res) => {
 exports.addContact = async (req, res) => {
   try {
     const { name, phone, relation, relationship } = req.body;
-    if (!name || !phone) {
+    if (typeof name !== 'string' || !name.trim() ||
+        typeof phone !== 'string' || !phone.trim()) {
       return res.status(400).json({
         success: false,
         message: 'Name and phone are required for emergency contact',
@@ -86,20 +87,25 @@ exports.addContact = async (req, res) => {
     }
 
     const current = (await db.getUser(req.userId)) || { id: req.userId, email: req.email, emergency_contacts: [] };
-    const contacts = current.emergency_contacts || [];
+    const contacts = current.emergency_contacts || current.emergencyContacts || [];
+    if (contacts.length >= 5) {
+      return res.status(400).json({
+        success: false,
+        message: 'Maximum 5 emergency contacts allowed.',
+      });
+    }
 
+    const contactRelation = relation || relationship;
     const newContact = {
       id: 'contact_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
       name: name.trim(),
       phone: phone.trim(),
-      relation: (relation || relationship || '').trim(),
+      relation: typeof contactRelation === 'string' ? contactRelation.trim() : '',
     };
-
-    contacts.push(newContact);
 
     const updated = await db.upsertUser({
       ...current,
-      emergency_contacts: contacts,
+      emergency_contacts: [...contacts, newContact],
     });
 
     return res.json({
